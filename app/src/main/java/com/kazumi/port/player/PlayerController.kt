@@ -263,7 +263,33 @@ class PlayerController(
             )
         )
 
-        val player = ExoPlayer.Builder(context).build().apply {
+        // 缓冲策略：对齐原版（media_kit/mpv）"几乎一次拉完"的观感。
+        //
+        // 原版参数：demuxer-max-bytes = 1500MB、cache-secs = 36000（约 10 小时），
+        // 也就是 mpv 会非常激进地把后续内容提前拉进内存/缓存，因此极少出现"看着看着卡一下"。
+        //
+        // 移植版此前用 `ExoPlayer.Builder(context).build()`，即 media3 默认 DefaultLoadControl：
+        // min=max=50s、起播阈值 2.5s、重缓冲 5s。实测日志（kazumi_2026-11-25）里，
+        // 21:16:37 起到 21:18:33 连续 5 次 playbackState=BUFFERING（间隔 16~57 秒），
+        // 就是"缓冲窗口太小 + 重缓冲门槛高"的典型表现。
+        //
+        // 这里把缓冲窗口拉到 2 分钟（max），起播降到 1.5s、重缓冲降到 3s，
+        // 并保留 30s 回退缓冲（seek 回看不用重新请求）；同时用 setTargetBufferBytes
+        // 限制总占用上限，避免长视频把内存吃穿（1500MB 是桌面 mpv 的量级，手机上不可照搬）。
+        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 30_000,
+                /* maxBufferMs = */ 120_000,
+                /* bufferForPlaybackMs = */ 1_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 3_000
+            )
+            // 回退缓冲 30s：拖回去看不用重新下载；true = 保留关键帧起点
+            .setBackBuffer(30_000, true)
+            // 总缓冲上限 96MB：既够 2 分钟高码率，又不至于 OOM
+            .setTargetBufferBytes(96 * 1024 * 1024)
+            .build()
+
+        val player = ExoPlayer.Builder(context).setLoadControl(loadControl).build().apply {
             addListener(playerListener)
             addAnalyticsListener(analyticsListener)
             setPlayWhenReady(true)
@@ -540,6 +566,15 @@ class PlayerController(
     val positionMs: StateFlow<Long> = _positionMs.asStateFlow()
 
     /**
+     * 已缓冲位置（ms），与 [positionMs] 同频采样。
+     *
+     * 用途：底部进度条要画"缓冲段"（对齐原版 player_progress_bar.dart 的 buffered 参数）。
+     * 同样独立成 StateFlow 而不放进 uiState，避免每 200ms 产出新 uiState 触发整页重组。
+     */
+    private val _bufferedMs = MutableStateFlow(0L)
+    val bufferedMs: StateFlow<Long> = _bufferedMs.asStateFlow()
+
+    /**
      * 定时刷新进度（供 Compose LaunchedEffect 调用）
      *
      * 只写独立 positionMs；uiState.durationMs 仅在真正变化时才更新，
@@ -548,6 +583,9 @@ class PlayerController(
     suspend fun tickProgress() {
         val player = exoPlayer ?: return
         _positionMs.value = player.currentPosition
+        // 已缓冲位置：进度条画缓冲段用。bufferedPosition 恒 >= currentPosition，
+        // 但拖动/换集瞬间可能短暂读到旧值，这里不做额外校验（绘制侧会 clamp）。
+        _bufferedMs.value = player.bufferedPosition
         // ExoPlayer 在时长未知/直播流时 duration 返回 C.TIME_UNSET（Long.MIN_VALUE），
         // 直接写入会让底部进度与 HUD 显示成垃圾值，统一过滤为 0。
         val duration = player.duration.takeIf { d -> d > 0 } ?: 0L
