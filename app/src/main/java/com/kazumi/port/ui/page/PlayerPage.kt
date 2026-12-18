@@ -8,11 +8,12 @@ import android.graphics.Bitmap
 import android.view.ViewGroup
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,17 +25,26 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.zIndex
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
@@ -54,9 +64,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -74,7 +82,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -593,7 +603,7 @@ fun PlayerPage(
     var interactiveSeeking by remember { mutableStateOf(false) }
 
     // 底部进度条拖动状态：拖动期间不自动隐藏控制条。
-    // barValue 在 PlayerTransportBar 内部自行管理（避免每帧回调到顶层触发整页重组），
+    // 拖动中的进度值与缓冲值由 PlayerProgressBar 内部自行管理（避免每帧回调到顶层触发整页重组），
     // 这里只用 barDragging 控制自动隐藏计时。
     var barDragging by remember { mutableStateOf(false) }
 
@@ -1463,10 +1473,16 @@ fun PlayerPage(
         }
 
         // 底部控制条（对齐原版 flutter PlayerTransportBar / player_item_panel._buildBottomControls）
-        // 竖屏（compact，!isFullscreen）：Column [时间] / [进度条] / [播放-暂停 下一集 --- 全屏]——单行不超高
-        // 全屏（isFullscreen）：Row [播放-暂停] [下一集] [快退] [快进] [静音] [弹幕开关] [倍速] [视频比例] [弹幕设置] --- [全屏]
+        // 竖屏（compact，!isFullscreen）：单行 Row [播放-暂停][下一集][进度条(weight)][时间][全屏]
+        // 全屏（isFullscreen）：Column [时间] / [进度条] / Row [播放-暂停][下一集][快退][快进][静音][弹幕开关][倍速][视频比例][弹幕设置] --- [全屏]
         // 全屏按钮固定在底部最右（原版 compact 也是底部最右，不放顶部）
         if (controlsVisible && !locked) {
+            // 竖屏（compact）与横屏全屏（非 compact）结构不同，逐项对齐原版 PlayerTransportBar：
+            //   compact    → 单行 Row [playPause][nextEpisode][Expanded(进度条)][时间][fullscreen]
+            //   非 compact → Column [时间] / [进度条] / [playPause][nextEpisode][宽控件][fullscreen]
+            // 旧实现竖屏用 Column 三行（时间一行 + 进度条一行 + 按钮一行），比原版多占两行，
+            // 在竖屏会把播放器画面挡掉一大块 —— 这正是"严格遮挡播放器"的直接原因。
+            val compactBar = !isFullscreen
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -1474,14 +1490,21 @@ fun PlayerPage(
                     .background(Color.Black.copy(alpha = 0.6f))
                     .padding(horizontal = 8.dp, vertical = 6.dp)
             ) {
-                // 当前/总时间 + 进度条：独立子作用域订阅 positionMs，避免整页重组
-                PlayerTransportBar(
-                    playerController = playerController,
-                    modifier = Modifier.fillMaxWidth(),
-                    durationMs = uiState.durationMs,
-                    onDraggingChange = { barDragging = it }
-                )
-                // 按钮行：竖屏只保留 播放/暂停 + 下一集 + 全屏；宽控件仅横屏显示
+                if (!compactBar) {
+                    // 全屏：时间在进度条上方（原版 PlayerTimeLabelPlacement.aboveProgress），
+                    // 进度条独立一行 —— 横屏宽度足够，不需要挤进按钮行
+                    PlayerTimeLabel(
+                        playerController = playerController,
+                        durationMs = uiState.durationMs,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    PlayerProgressBar(
+                        playerController = playerController,
+                        modifier = Modifier.fillMaxWidth(),
+                        durationMs = uiState.durationMs,
+                        onDraggingChange = { barDragging = it }
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -1494,11 +1517,32 @@ fun PlayerPage(
                             tint = Color.White
                         )
                     }
-                    // 下一集（原版 nextEpisode）
-                    if (roads.isNotEmpty()) {
+                    // 下一集（原版 nextEpisode）：仅非 compact（全屏）显示。
+                    // 原版 PlayerTransportBar 的 compact 分支是
+                    // Row[playPause, Expanded(progress), timeLabel, fullscreen] —— 不含 nextEpisode。
+                    // 竖屏保留它会把进度条再挤掉 48dp（360dp 屏上进度条只剩 ~100dp）；竖屏切下一集
+                    // 仍有两个入口：「更多」菜单 →「下一集」、播放器下方选集面板。
+                    if (isFullscreen && roads.isNotEmpty()) {
                         IconButton(onClick = { playNextOrPrev(1) }) {
                             Icon(Icons.Filled.SkipNext, contentDescription = "下一集", tint = Color.White)
                         }
+                    }
+                    // 竖屏：进度条嵌进同一行（原版 compact 的 Expanded(child: progressBuilder)），
+                    // 时间标签紧随其后，四个元素共用一行，不再额外占两行
+                    if (compactBar) {
+                        PlayerProgressBar(
+                            playerController = playerController,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 4.dp),
+                            durationMs = uiState.durationMs,
+                            onDraggingChange = { barDragging = it }
+                        )
+                        PlayerTimeLabel(
+                            playerController = playerController,
+                            durationMs = uiState.durationMs,
+                            modifier = Modifier.padding(end = 2.dp)
+                        )
                     }
                     // 以下宽控件仅在横屏全屏时显示（对齐原版：竖屏 compact 收起）
                     if (isFullscreen) {
@@ -1640,7 +1684,12 @@ fun PlayerPage(
                             }
                         }
                     }
-                    Spacer(Modifier.weight(1f))
+                    // 占位：只在非 compact（全屏）时把全屏按钮推到最右。
+                    // 竖屏时进度条已经用 weight(1f) 吃掉剩余宽度，再放一个 weight 占位
+                    // 会和进度条平分空间，把进度条压成一半宽。
+                    if (!compactBar) {
+                        Spacer(Modifier.weight(1f))
+                    }
                     // 全屏/退出全屏（对齐原版：底部最右）
                     IconButton(onClick = { isFullscreen = !isFullscreen }) {
                         Icon(
@@ -1825,81 +1874,160 @@ private fun PlayerSeekHudScope(
     )
 }
 
+/** 进度条视觉参数，逐项对齐原版 player_progress_bar.dart（_barHeight=5 / _thumbRadius=8 / _thumbGlowRadius=18） */
+private val ProgressBarHeight = 5.dp
+private val ProgressThumbRadius = 8.dp
+private val ProgressThumbGlowRadius = 18.dp
+/** 触摸命中区高度：视觉只有 5dp，太薄不好按，命中区放大到 32dp（绘制仍垂直居中） */
+private val ProgressTouchHeight = 32.dp
+
 /**
- * 底部时间 + 进度条独立作用域：内部订阅 positionMs（200ms 变化），
- * 拖动状态本地管理；只有本组件随进度重组，控制条其余按钮不受影响。
+ * 播放进度条：自绘扁平样式，对齐原版 player_progress_bar.dart（原版是 CustomPaint 手绘，不是 MD3 Slider）。
+ *
+ * 绘制层次与原版一致：轨道底色 → 缓冲段 → 已播段 → thumb（拖动时先画光晕）。
+ *
+ * 与原版的有意偏离（仅 2 处，均有理由）：
+ * 1. **缓冲段可见**：原版 `drawBar(1, faded)` 与 `drawBar(buffered, faded)` 用的是同一个颜色，
+ *    所以原版缓冲段在视觉上其实看不见；这里给缓冲段更高 alpha 单独绘制，便于用肉眼确认
+ *    "缓冲是不是跟得上"（对应缓冲卡顿问题的排查需要）。
+ * 2. **触摸拖动不弹时间气泡**：原版只有鼠标拖动才显示浮层预览，触摸时只用 thumb 光晕放大；
+ *    旧移植版对触摸也弹气泡，属于偏离原版的额外行为，这里改回原版。
  */
 @Composable
-private fun PlayerTransportBar(
+private fun PlayerProgressBar(
     playerController: PlayerController,
-    modifier: Modifier = Modifier,
     durationMs: Long,
+    modifier: Modifier = Modifier,
     onDraggingChange: (Boolean) -> Unit
 ) {
+    // 进度/缓冲各自订阅：只有本组件随 200ms 进度重组，控制条其余按钮不受影响
+    //（对齐原版 "Playback ticks only rebuild the progress bar and its time labels"）
     val positionMs by playerController.positionMs.collectAsState()
-    var barDragging by remember { mutableStateOf(false) }
-    var barValue by remember { mutableFloatStateOf(0f) }
+    val bufferedMs by playerController.bufferedMs.collectAsState()
 
-    // 当前/总时间（竖屏在进度条上方，对齐原版 aboveProgress）
+    val seekable = durationMs > 0L
+    var dragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+
+    val playedFraction = when {
+        dragging -> dragFraction
+        seekable -> (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        else -> 0f
+    }
+    val bufferedFraction = if (seekable) {
+        (bufferedMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val primary = MaterialTheme.colorScheme.primary
+
+    Canvas(
+        modifier = modifier
+            .height(ProgressTouchHeight)
+            .pointerInput(seekable, durationMs) {
+                if (!seekable) return@pointerInput
+                awaitEachGesture {
+                    // 原版 _ProgressDragRecognizer 在接触瞬间就 accept —— 按下即 seek，无需先越过 slop
+                    val down = awaitFirstDown()
+                    val halfBar = ProgressBarHeight.toPx() / 2f
+                    val startX = halfBar
+                    val endX = size.width.toFloat() - halfBar
+                    fun fractionAt(x: Float): Float =
+                        if (endX <= startX) 0f
+                        else ((x - startX) / (endX - startX)).coerceIn(0f, 1f)
+
+                    dragging = true
+                    dragFraction = fractionAt(down.position.x)
+                    onDraggingChange(true)
+
+                    // cancelled 语义对齐原版 onDragEnd(cancelled)：抬起=false，被取消=true
+                    var cancelled = true
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                cancelled = false
+                                break
+                            }
+                            change.consume()
+                            dragFraction = fractionAt(change.position.x)
+                        }
+                    } finally {
+                        val finalFraction = dragFraction
+                        dragging = false
+                        onDraggingChange(false)
+                        // 只有正常抬起才落地 seek；被取消（来电/切后台/手势被抢）不跳转
+                        if (!cancelled) {
+                            playerController.seekTo(
+                                (finalFraction * durationMs).toLong(),
+                                enableSync = false
+                            )
+                        }
+                    }
+                }
+            }
+    ) {
+        val barPx = ProgressBarHeight.toPx()
+        val centerY = size.height / 2f
+        // 原版 _Track：圆头线段两端各内缩半个线宽，避免圆形端点被裁掉
+        val startX = barPx / 2f
+        val endX = size.width - barPx / 2f
+        if (endX <= startX) return@Canvas
+        fun xAt(f: Float): Float = startX + (endX - startX) * f.coerceIn(0f, 1f)
+        fun drawBar(fraction: Float, color: Color) {
+            drawLine(
+                color = color,
+                start = Offset(startX, centerY),
+                end = Offset(xAt(fraction), centerY),
+                strokeWidth = barPx,
+                cap = StrokeCap.Round
+            )
+        }
+        drawBar(1f, primary.copy(alpha = 0.22f))
+        drawBar(bufferedFraction, primary.copy(alpha = 0.38f))
+        drawBar(playedFraction, primary)
+
+        val thumbCenter = Offset(xAt(playedFraction), centerY)
+        if (dragging) {
+            // 原版 alpha = 80/255
+            drawCircle(
+                color = primary.copy(alpha = 80f / 255f),
+                radius = ProgressThumbGlowRadius.toPx(),
+                center = thumbCenter
+            )
+        }
+        drawCircle(
+            color = primary,
+            radius = ProgressThumbRadius.toPx(),
+            center = thumbCenter
+        )
+    }
+}
+
+/**
+ * 时间标签：当前 / 总时长，独立订阅 positionMs，避免整页重组。
+ *
+ * 用等宽字体对齐原版的 `FontFeature.tabularFigures()` —— 否则秒数从 9 跳到 10 时
+ * 文本宽度变化会把同一行里的进度条挤得左右跳动。
+ * 字号固定 12sp（原版移动端 compact 与非 compact 都是 12）。
+ */
+@Composable
+private fun PlayerTimeLabel(
+    playerController: PlayerController,
+    durationMs: Long,
+    modifier: Modifier = Modifier
+) {
+    val positionMs by playerController.positionMs.collectAsState()
     Text(
         text = formatMs(positionMs) + " / " + formatMs(durationMs),
         color = Color.White,
-        style = MaterialTheme.typography.labelSmall,
-        modifier = Modifier.padding(horizontal = 4.dp)
-    )
-    // 进度条：可拖动 + 拖动时间气泡（对齐原版 player_progress_bar）
-    val barProgress = if (durationMs > 0) {
-        val raw = if (barDragging) barValue
-        else positionMs.toFloat() / durationMs.toFloat()
-        raw.coerceIn(0f, 1f)
-    } else 0f
-    androidx.compose.foundation.layout.BoxWithConstraints(
+        fontSize = 12.sp,
+        fontFamily = FontFamily.Monospace,
+        maxLines = 1,
+        softWrap = false,
         modifier = modifier
-    ) {
-        if (barDragging && durationMs > 0 && maxWidth > 0.dp) {
-            val frac = barValue.coerceIn(0f, 1f)
-            val bubbleText = formatMs((barValue * durationMs).toLong())
-            val bubbleWidth = 68.dp
-            val left = (maxWidth - bubbleWidth) * frac
-            androidx.compose.foundation.layout.Box(
-                modifier = Modifier
-                    .offset(x = left, y = (-42).dp)
-                    .width(bubbleWidth)
-                    .height(32.dp)
-                    .zIndex(1f)
-                    .background(
-                        Color.Black.copy(alpha = 0.85f),
-                        androidx.compose.foundation.shape.RoundedCornerShape(8.dp)
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = bubbleText,
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelMedium
-                )
-            }
-        }
-        Slider(
-            value = barProgress,
-            onValueChange = { v ->
-                barDragging = true
-                barValue = v
-                onDraggingChange(true)
-            },
-            onValueChangeFinished = {
-                barDragging = false
-                onDraggingChange(false)
-                if (durationMs > 0) {
-                    playerController.seekTo(
-                        (barValue * durationMs).toLong(),
-                        enableSync = false
-                    )
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        )
-    }
+    )
 }
 
 /**
@@ -1943,81 +2071,108 @@ private fun PlayerGestureLayer(
     onLongPressSpeedStart: () -> Unit = {},
     onLongPressSpeedEnd: () -> Unit = {}
 ) {
-    var horizontalDragActive by remember { mutableStateOf(false) }
-    var verticalDragActive by remember { mutableStateOf(false) }
-    /** vertical 手势的起点 X（锁定左右半屏判定，horizontal 不碰它，避免滑音量途中被覆盖成亮度） */
-    var verticalStartX by remember { mutableFloatStateOf(0f) }
     var longPressSpeedActive by remember { mutableStateOf(false) }
     Box(
-        modifier = modifier.pointerInput(locked) {
-            if (locked) return@pointerInput
-            detectTapGestures(
-                onPress = {
-                    longPressSpeedActive = false
-                    tryAwaitRelease()
-                    if (longPressSpeedActive) {
+        modifier = modifier
+            // ① 点击 / 双击 / 长按倍速：仍交给 detectTapGestures（内部 waitForUpOrCancellation，不会抢拖动）
+            .pointerInput(locked) {
+                if (locked) return@pointerInput
+                detectTapGestures(
+                    onPress = {
                         longPressSpeedActive = false
-                        onLongPressSpeedEnd()
+                        tryAwaitRelease()
+                        if (longPressSpeedActive) {
+                            longPressSpeedActive = false
+                            onLongPressSpeedEnd()
+                        }
+                    },
+                    onLongPress = {
+                        longPressSpeedActive = true
+                        onLongPressSpeedStart()
+                    },
+                    onTap = { onTap() },
+                    onDoubleTap = { onDoubleTap() }
+                )
+            }
+            // ② 拖动：单一手势仲裁器，对齐 Flutter gesture arena —— 谁先越过 touchSlop 谁独占本次手势，
+            //    之后另一轴的手势绝不介入。（旧实现是水平/垂直两个 pointerInput 并行竞争，
+            //    斜向滑动时垂直方向常常先越过自己的 slop，于是"左右滑动却调音量/亮度"。）
+            .pointerInput(locked) {
+                if (locked) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downId = down.id
+                    val startX = down.position.x
+                    val startY = down.position.y
+                    val touchSlop = viewConfiguration.touchSlop
+                    var lastX = startX
+                    var lastY = startY
+
+                    // 阶段 1：判定主轴。0=未定，1=水平，2=垂直
+                    var axis = 0
+                    while (axis == 0) {
+                        // 长按倍速已被点击层接管，本次手势不参与拖动
+                        if (longPressSpeedActive) return@awaitEachGesture
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == downId }
+                            ?: return@awaitEachGesture
+                        if (!change.pressed) return@awaitEachGesture
+                        val dx = change.position.x - startX
+                        val dy = change.position.y - startY
+                        if (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop) {
+                            // 一次性锁定：水平位移不短于垂直位移才算水平手势
+                            axis = if (kotlin.math.abs(dx) >= kotlin.math.abs(dy)) 1 else 2
+                            lastX = change.position.x
+                            lastY = change.position.y
+                            if (axis == 1) onHorizontalDragStart() else onVerticalDragStart()
+                        }
                     }
-                },
-                onLongPress = {
-                    longPressSpeedActive = true
-                    onLongPressSpeedStart()
-                },
-                onTap = { onTap() },
-                onDoubleTap = { onDoubleTap() }
-            )
-        }.pointerInput(locked) {
-            if (locked) return@pointerInput
-            detectHorizontalDragGestures(
-                onDragStart = { offset ->
-                    // 垂直手势进行中时忽略水平手势（一次手势只做一个动作，防止滑音量时误触发 seek/暂停）
-                    if (!verticalDragActive) {
-                        horizontalDragActive = true
-                        onHorizontalDragStart()
-                    }
-                },
-                onDragEnd = {
-                    horizontalDragActive = false
-                    onHorizontalDragEnd(false)
-                },
-                onDragCancel = {
-                    horizontalDragActive = false
-                    onHorizontalDragEnd(true)
-                },
-                onHorizontalDrag = { change, dragAmount ->
-                    if (horizontalDragActive) {
-                        change.consume()
-                        onHorizontalDrag(dragAmount, size.width.toFloat())
+
+                    // 阶段 2：只走已锁定的分支，逐事件按坐标差分回调
+                    if (axis == 1) {
+                        var cancelled = true
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == downId } ?: break
+                                if (!change.pressed) {
+                                    cancelled = false
+                                    break
+                                }
+                                val dx = change.position.x - lastX
+                                lastX = change.position.x
+                                if (dx != 0f) {
+                                    change.consume()
+                                    onHorizontalDrag(dx, size.width.toFloat())
+                                }
+                            }
+                        } finally {
+                            onHorizontalDragEnd(cancelled)
+                        }
+                    } else {
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == downId } ?: break
+                                if (!change.pressed) break
+                                val dy = change.position.y - lastY
+                                lastY = change.position.y
+                                if (dy != 0f) {
+                                    change.consume()
+                                    onVerticalDrag(
+                                        dy,
+                                        size.height.toFloat(),
+                                        startX,
+                                        size.width.toFloat()
+                                    )
+                                }
+                            }
+                        } finally {
+                            onVerticalDragEnd()
+                        }
                     }
                 }
-            )
-        }.pointerInput(locked) {
-            if (locked) return@pointerInput
-            detectVerticalDragGestures(
-                onDragStart = { offset ->
-                    if (!horizontalDragActive) {
-                        verticalStartX = offset.x
-                        verticalDragActive = true
-                        onVerticalDragStart()
-                    }
-                },
-                onDragEnd = {
-                    verticalDragActive = false
-                    onVerticalDragEnd()
-                },
-                onDragCancel = {
-                    verticalDragActive = false
-                    onVerticalDragEnd()
-                },
-                onVerticalDrag = { change, dragAmount ->
-                    if (verticalDragActive) {
-                        change.consume()
-                        onVerticalDrag(dragAmount, size.height.toFloat(), verticalStartX, size.width.toFloat())
-                    }
-                }
-            )
-        }
+            }
     ) {}
 }
 
@@ -2204,77 +2359,106 @@ private fun NonFullscreenEpisodePanel(
                     }
                     Icon(Icons.Filled.ExpandMore, contentDescription = "切换线路", tint = MaterialTheme.colorScheme.onSurface)
                 }
-                DropdownMenu(
-                    expanded = roadMenuOpen,
-                    onDismissRequest = { roadMenuOpen = false },
-                    shape = RoundedCornerShape(28.dp),
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier
-                        // 对齐原版 _RoadSelector：宽度=按钮宽度（屏宽-32）、高度封顶 400dp
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .heightIn(max = 400.dp)
-                ) {
-                    // 标题（对齐原版「选择播放线路」labelLarge + onSurfaceVariant）
-                    Text(
-                        text = "选择播放线路",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)
-                    )
-                    roads.forEachIndexed { index, r ->
-                        val name = r.name.trim().ifEmpty { "播放线路 ${index + 1}" }
-                        val selected = index == visibleRoad
-                        Box(
+                if (roadMenuOpen) {
+                    val density = LocalDensity.current
+                    val insetPx = with(density) { 16.dp.roundToPx() }
+                    val gapPx = with(density) { 4.dp.roundToPx() }
+                    Popup(
+                        popupPositionProvider = object : PopupPositionProvider {
+                            override fun calculatePosition(
+                                anchorBounds: IntRect,
+                                windowSize: IntSize,
+                                layoutDirection: LayoutDirection,
+                                popupContentSize: IntSize
+                            ): IntOffset {
+                                // 原版 _RoadSelector：MenuAnchor alignment bottomStart —— 贴按钮下方展开；
+                                // 下方空间不够才翻到上方。Material3 DropdownMenu 在可用空间不足时会以上下
+                                // 双向铺开的方式扩张，正是"向上向下都伸展开、铺得太大遮挡播放器"的来源。
+                                val below = anchorBounds.bottom + gapPx
+                                val y = if (below + popupContentSize.height <= windowSize.height) {
+                                    below
+                                } else {
+                                    (anchorBounds.top - popupContentSize.height - gapPx).coerceAtLeast(0)
+                                }
+                                return IntOffset(anchorBounds.left + insetPx, y)
+                            }
+                        },
+                        onDismissRequest = { roadMenuOpen = false },
+                        properties = PopupProperties(focusable = true)
+                    ) {
+                        Column(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(
-                                    RoundedCornerShape(
-                                        topStart = if (index == 0) 20.dp else 4.dp,
-                                        topEnd = if (index == 0) 20.dp else 4.dp,
-                                        bottomStart = if (index == roads.size - 1) 20.dp else 4.dp,
-                                        bottomEnd = if (index == roads.size - 1) 20.dp else 4.dp
-                                    )
-                                )
-                                .background(
-                                    if (selected) MaterialTheme.colorScheme.secondaryContainer
-                                    else MaterialTheme.colorScheme.surfaceContainerLow
-                                )
-                                .clickable {
-                                    roadMenuOpen = false
-                                    if (visibleRoad == index) return@clickable
-                                    visibleRoad = index
-                                    // 点线路立即切到该线路的当前集播放（与原版一致）
-                                    if (index != selectedRoad) {
-                                        val target = roads.getOrNull(index)
-                                        val maxIdx = (target?.data?.size ?: 0) - 1
-                                        val epIdx = (selectedEpisode - 1).coerceIn(0, maxIdx.coerceAtLeast(0))
-                                        onSelect(epIdx, index)
+                                // 宽=按钮实体宽（屏宽-32）、高≤400dp 且内部可滚（对齐原版 maximumSize 限制）
+                                // 宽度直接由屏宽算：按钮在 16dp 边距内 fillMaxWidth → 宽度恒为 屏宽-32。
+                                // 不用 anchorBounds，避免首帧布局前状态为 0 算出负宽度。
+                                .width((LocalConfiguration.current.screenWidthDp.dp) - 32.dp)
+                                .heightIn(max = 400.dp)
+                                .clip(RoundedCornerShape(28.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainer)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            // 标题（对齐原版「选择播放线路」labelLarge + onSurfaceVariant）
+                            Text(
+                                text = "选择播放线路",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)
+                            )
+                            roads.forEachIndexed { index, r ->
+                                val name = r.name.trim().ifEmpty { "播放线路 ${index + 1}" }
+                                val selected = index == visibleRoad
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(
+                                            RoundedCornerShape(
+                                                topStart = if (index == 0) 20.dp else 4.dp,
+                                                topEnd = if (index == 0) 20.dp else 4.dp,
+                                                bottomStart = if (index == roads.size - 1) 20.dp else 4.dp,
+                                                bottomEnd = if (index == roads.size - 1) 20.dp else 4.dp
+                                            )
+                                        )
+                                        .background(
+                                            if (selected) MaterialTheme.colorScheme.secondaryContainer
+                                            else MaterialTheme.colorScheme.surfaceContainerLow
+                                        )
+                                        .clickable {
+                                            roadMenuOpen = false
+                                            if (visibleRoad == index) return@clickable
+                                            visibleRoad = index
+                                            // 点线路立即切到该线路的当前集播放（与原版一致）
+                                            if (index != selectedRoad) {
+                                                val target = roads.getOrNull(index)
+                                                val maxIdx = (target?.data?.size ?: 0) - 1
+                                                val epIdx = (selectedEpisode - 1).coerceIn(0, maxIdx.coerceAtLeast(0))
+                                                onSelect(epIdx, index)
+                                            }
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                                ) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        Text(
+                                            text = name,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer
+                                            else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = "${r.data.size} 集",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
                                 }
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
-                        ) {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                Text(
-                                    text = name,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer
-                                    else MaterialTheme.colorScheme.onSurface
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = "${r.data.size} 集",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer
-                                    else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                if (index != roads.size - 1) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                }
                             }
-                        }
-                        if (index != roads.size - 1) {
-                            Spacer(modifier = Modifier.height(2.dp))
                         }
                     }
                 }
